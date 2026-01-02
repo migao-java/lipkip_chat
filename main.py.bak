@@ -1,0 +1,332 @@
+import socket
+import threading
+import tkinter as tk
+from tkinter import scrolledtext, messagebox, simpledialog
+import json
+import time
+import os
+
+# main.py
+# Lipkip Chat Server and Client
+# This is a complete chat application designed for use in mainland China.
+# It includes a server that can be accessed by all users and a graphical client interface.
+
+# IMPORTANT DISCLAIMER:
+# - This code is for educational purposes only.
+# - Running a public server requires compliance with Chinese internet regulations.
+# - You must obtain an ICP license (备案) if you plan to host this publicly.
+# - Ensure all user data is handled securely and in accordance with privacy laws.
+
+
+# --- Configuration ---
+SERVER_HOST = '0.0.0.0'  # Listen on all available network interfaces
+SERVER_PORT = 9999
+BUFFER_SIZE = 1024
+ENCODING = 'utf-8'
+
+# --- Server Code ---
+class ChatServer:
+    def __init__(self, host, port):
+        self.host = host
+        self.port = port
+        self.server_socket = None
+        self.clients = {}  # {client_socket: username}
+        self.running = False
+
+    def start(self):
+        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.server_socket.bind((self.host, self.port))
+            self.server_socket.listen(5)
+            self.running = True
+            print(f"[*] 服务器监听中: {self.host}:{self.port}")
+            
+            # Start accepting connections in a separate thread
+            accept_thread = threading.Thread(target=self._accept_connections)
+            accept_thread.daemon = True
+            accept_thread.start()
+            return True
+        except Exception as e:
+            print(f"[!] 服务器启动失败: {e}")
+            return False
+
+    def _accept_connections(self):
+        while self.running:
+            try:
+                client_socket, addr = self.server_socket.accept()
+                print(f"[+] 新连接来自 {addr}")
+                
+                # Handle client authentication
+                threading.Thread(target=self._handle_client, args=(client_socket,)).start()
+            except OSError:
+                break  # Socket closed
+
+    def _handle_client(self, client_socket):
+        try:
+            # Receive username
+            data = client_socket.recv(BUFFER_SIZE).decode(ENCODING)
+            if not data:
+                client_socket.close()
+                return
+            
+            message = json.loads(data)
+            if message['type'] != 'connect':
+                client_socket.close()
+                return
+                
+            username = message['username']
+            self.clients[client_socket] = username
+            self.broadcast_system_message(f"{username} 加入了聊天室。")
+            
+            # Listen for messages
+            while self.running:
+                try:
+                    data = client_socket.recv(BUFFER_SIZE)
+                    if not data:
+                        break
+                    
+                    msg = json.loads(data.decode(ENCODING))
+                    if msg['type'] == 'message':
+                        self.broadcast_message(username, msg['content'])
+                    elif msg['type'] == 'disconnect':
+                        break
+                except (ConnectionResetError, json.JSONDecodeError):
+                    break
+        
+        except Exception as e:
+            print(f"[!] 客户端错误: {e}")
+        finally:
+            self.remove_client(client_socket)
+
+    def remove_client(self, client_socket):
+        if client_socket in self.clients:
+            username = self.clients[client_socket]
+            del self.clients[client_socket]
+            client_socket.close()
+            self.broadcast_system_message(f"{username} 离开了聊天室。")
+            print(f"[-] 移除了 {username}")
+
+    def broadcast_message(self, username, content):
+        msg = json.dumps({'type': 'message', 'username': username, 'content': content})
+        self._send_to_all(msg)
+
+    def broadcast_system_message(self, content):
+        msg = json.dumps({'type': 'system', 'content': content})
+        self._send_to_all(msg)
+
+    def _send_to_all(self, msg_json):
+        disconnected = []
+        for sock in self.clients:
+            try:
+                sock.sendall(msg_json.encode(ENCODING))
+            except:
+                disconnected.append(sock)
+        
+        for sock in disconnected:
+            self.remove_client(sock)
+
+    def stop(self):
+        self.running = False
+        for sock in list(self.clients.keys()):
+            self.remove_client(sock)
+        if self.server_socket:
+            self.server_socket.close()
+
+# --- Client Code ---
+class ChatClient:
+    def __init__(self, server_ip, username):
+        self.server_ip = server_ip
+        self.username = username
+        self.client_socket = None
+        self.running = False
+
+    def connect(self):
+        try:
+            self.client_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.client_socket.connect((self.server_ip, SERVER_PORT))
+            self.running = True
+            
+            # Send username
+            auth_msg = json.dumps({'type': 'connect', 'username': self.username})
+            self.client_socket.sendall(auth_msg.encode(ENCODING))
+            return True
+        except Exception as e:
+            print(f"[!] 连接失败: {e}")
+            return False
+
+    def send_message(self, content):
+        if not self.running:
+            return
+        try:
+            msg = json.dumps({'type': 'message', 'content': content})
+            self.client_socket.sendall(msg.encode(ENCODING))
+        except Exception as e:
+            print(f"[!] 发送失败: {e}")
+
+    def disconnect(self):
+        if self.running:
+            try:
+                msg = json.dumps({'type': 'disconnect'})
+                self.client_socket.sendall(msg.encode(ENCODING))
+            except:
+                pass
+            self.running = False
+            if self.client_socket:
+                self.client_socket.close()
+
+    def receive_messages(self, callback):
+        """Runs in a thread to receive messages and calls callback with data"""
+        while self.running:
+            try:
+                data = self.client_socket.recv(BUFFER_SIZE)
+                if not data:
+                    break
+                message = json.loads(data.decode(ENCODING))
+                callback(message)
+            except (ConnectionResetError, json.JSONDecodeError):
+                break
+            except OSError:
+                break
+        self.running = False
+
+# --- GUI (Client Interface) ---
+class ClientGUI:
+    def __init__(self, root, client):
+        self.root = root
+        self.client = client
+        self.root.title(f"Lipkip Chat - {client.username}")
+        self.root.geometry("600x500")
+        
+        # Chat Display Area
+        self.chat_area = scrolledtext.ScrolledText(root, state='disabled', wrap=tk.WORD)
+        self.chat_area.pack(padx=10, pady=10, fill=tk.BOTH, expand=True)
+        
+        # Input Area Frame
+        input_frame = tk.Frame(root)
+        input_frame.pack(padx=10, pady=5, fill=tk.X)
+        
+        self.msg_entry = tk.Entry(input_frame)
+        self.msg_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.msg_entry.bind("<Return>", self.send_message)
+        
+        send_btn = tk.Button(input_frame, text="发送", command=self.send_message)
+        send_btn.pack(side=tk.RIGHT, padx=5)
+        
+        # Handle window close
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+
+    def append_message(self, msg):
+        self.chat_area.config(state='normal')
+        timestamp = time.strftime("%H:%M:%S")
+        
+        if msg['type'] == 'system':
+            self.chat_area.insert(tk.END, f"[SYSTEM {timestamp}] {msg['content']}\n", "system")
+            self.chat_area.tag_config("system", foreground="gray")
+        elif msg['type'] == 'message':
+            self.chat_area.insert(tk.END, f"[{msg['username']} {timestamp}] {msg['content']}\n", "user")
+            self.chat_area.tag_config("user", foreground="blue")
+            
+        self.chat_area.see(tk.END)
+        self.chat_area.config(state='disabled')
+
+    def send_message(self, event=None):
+        content = self.msg_entry.get().strip()
+        if content:
+            self.client.send_message(content)
+            self.msg_entry.delete(0, tk.END)
+
+    def on_closing(self):
+        if messagebox.askokcancel("退出", "您想断开连接吗？"):
+            self.client.disconnect()
+            self.root.destroy()
+
+# --- Main Application Logic ---
+def start_server_mode():
+    """启动服务器并在后台运行，同时为主机启动客户端"""
+    server = ChatServer(SERVER_HOST, SERVER_PORT)
+    if not server.start():
+        messagebox.showerror("错误", "启动服务器失败。端口可能被占用。")
+        return
+
+    # Give server a moment to bind
+    time.sleep(0.5)
+    
+    # Connect local client
+    connect_client("localhost", "Admin")
+
+def connect_client(ip, username):
+    """连接客户端到指定IP"""
+    client = ChatClient(ip, username)
+    if client.connect():
+        root = tk.Tk()
+        root.withdraw()  # 暂时隐藏根窗口
+        
+        # 启动GUI
+        gui_root = tk.Toplevel()
+        app = ClientGUI(gui_root, client)
+        
+        # 启动接收线程
+        receive_thread = threading.Thread(target=client.receive_messages, args=(app.append_message,))
+        receive_thread.daemon = True
+        receive_thread.start()
+        
+        gui_root.mainloop()
+    else:
+        messagebox.showerror("连接失败", f"无法连接到 {ip}")
+
+def main_menu():
+    """简单的CLI菜单来选择模式（因为无法在一个循环中轻松混合GUI和CLI）"""
+    print("=== Lipkip Chat ===")
+    print("1. 启动服务器（并启动主机客户端）")
+    print("2. 作为客户端连接")
+    choice = input("请选择选项 (1 或 2): ").strip()
+    
+    if choice == '1':
+        # 我们需要运行服务器然后运行GUI。
+        # 由于GUI需要主线程，我们在一个线程中运行服务器。
+        # 然而，Tkinter是单线程的。
+        # 对于简单脚本的最佳方法是：
+        # 1. 在单独的线程中启动服务器。
+        # 2. 在主线程上启动客户端GUI。
+        
+        server = ChatServer(SERVER_HOST, SERVER_PORT)
+        if server.start():
+            print("服务器已在后台启动。")
+            # 等待一小段时间以确保服务器启动
+            time.sleep(0.5)
+            # 为主机启动客户端
+            username = "Admin_Host"
+            client = ChatClient("127.0.0.1", username)
+            if client.connect():
+                root = tk.Tk()
+                root.withdraw()
+                gui_root = tk.Toplevel()
+                app = ClientGUI(gui_root, client)
+                
+                receive_thread = threading.Thread(target=client.receive_messages, args=(app.append_message,))
+                receive_thread.daemon = True
+                receive_thread.start()
+                
+                gui_root.mainloop()
+            else:
+                print("无法连接本地客户端。")
+        else:
+            print("服务器启动失败。")
+            
+    elif choice == '2':
+        ip = input("输入服务器IP (例如, 127.0.0.1): ").strip()
+        username = input("输入用户名: ").strip()
+        if not username:
+            username = "用户"
+        
+        # 运行客户端GUI
+        connect_client(ip, username)
+    else:
+        print("无效选项。")
+
+if __name__ == "__main__":
+    # Note: To run this properly, you might need to run the server part first
+    # or use the menu logic provided.
+    # For simplicity in a single file, we use the menu.
+    main_menu()
